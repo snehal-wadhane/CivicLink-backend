@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import base64
 from io import BytesIO
+import numpy as np
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
@@ -30,8 +31,6 @@ app.add_middleware(
 @app.get("/")
 def root():
     return {"message": "CivicLink backend running!"}
-
-import requests
 
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",        # Germany
@@ -86,7 +85,6 @@ def predict_pothole(image, model_path="pothole_yolov8_best.pt", min_conf=0.1):
     Returns:
         dict: {"severity": str, "confidence": float}
     """
-    import numpy as np
 
     class_names = ["minor_pothole", "medium_pothole", "major_pothole"]
     
@@ -116,6 +114,7 @@ def predict_pothole(image, model_path="pothole_yolov8_best.pt", min_conf=0.1):
     avg_confidence = float(np.mean(conf_scores[indices_of_category]))
     
     return {"severity": image_category, "confidence": avg_confidence}
+
 @app.post("/add_problem")
 async def add_problem(
     background_tasks: BackgroundTasks,
