@@ -25,6 +25,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+model = YOLO("pothole_yolov8_best.pt")
 # ----------------------
 # all functions
 # ----------------------
@@ -38,6 +39,48 @@ OVERPASS_URLS = [
     "https://overpass.kumi.systems/api/interpreter",  # Finland
     "https://overpass.openstreetmap.ru/api/interpreter", # Russia
 ]
+def get_all_amenities(lat, lon, radius=300):
+    query = f"""
+    [out:json];
+    (
+      node["amenity"~"hospital|school|bank|university"](around:{radius},{lat},{lon});
+      way["amenity"~"hospital|school|bank|university"](around:{radius},{lat},{lon});
+      relation["amenity"~"hospital|school|bank|university"](around:{radius},{lat},{lon});
+    );
+    out;
+    """
+
+    try:
+        response = requests.get(
+            "https://overpass-api.de/api/interpreter",
+            params={"data": query},
+            timeout=10
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        counts = {
+            "hospital": 0,
+            "school": 0,
+            "bank": 0,
+            "university": 0
+        }
+
+        for el in data.get("elements", []):
+            amenity = el.get("tags", {}).get("amenity")
+            if amenity in counts:
+                counts[amenity] += 1
+
+        return counts
+
+    except Exception as e:
+        print("Overpass failed:", e)
+        return {
+            "hospital": 0,
+            "school": 0,
+            "bank": 0,
+            "university": 0
+        }
 
 def get_osm_nearby_count(lat, lon, amenity_type, radius=500):
     """
@@ -56,7 +99,7 @@ def get_osm_nearby_count(lat, lon, amenity_type, radius=500):
 
     for url in OVERPASS_URLS:
         try:
-            response = requests.get(url, params={'data': overpass_query}, timeout=30)
+            response = requests.get(url, params={'data': overpass_query}, timeout=10)
             response.raise_for_status()
             data = response.json()
 
@@ -75,45 +118,40 @@ def get_osm_nearby_count(lat, lon, amenity_type, radius=500):
 
 
 # Your existing prediction function
-def predict_pothole(image, model_path="pothole_yolov8_best.pt", min_conf=0.1):
-    """
-    Args:
-        image (numpy array): OpenCV image.
-        model_path (str): Path to the trained YOLO model.
-        min_conf (float): Minimum confidence threshold to consider a detection.
-    
-    Returns:
-        dict: {"severity": str, "confidence": float}
-    """
+def predict_pothole(image, min_conf=0.1):
 
     class_names = ["minor_pothole", "medium_pothole", "major_pothole"]
-    
-    model = YOLO(model_path)
-    results = model(image)
+
+    results = model(image, imgsz=416, verbose=False)  # faster
     res = results[0]
-    
+
     if len(res.boxes) == 0 or res.boxes.conf.max() < min_conf:
         return {"severity": "No pothole detected", "confidence": 0.0}
-    
+
     cls_indices = res.boxes.cls.cpu().numpy()
     conf_scores = res.boxes.conf.cpu().numpy()
-    
+
     valid_indices = conf_scores >= min_conf
     cls_indices = cls_indices[valid_indices]
     conf_scores = conf_scores[valid_indices]
-    
+
     if len(cls_indices) == 0:
         return {"severity": "No pothole detected", "confidence": 0.0}
-    
+
     cls_counts = {name: 0 for name in class_names}
     for c in cls_indices:
         cls_counts[class_names[int(c)]] += 1
-    
+
     image_category = max(cls_counts, key=cls_counts.get)
-    indices_of_category = [i for i, c in enumerate(cls_indices) if class_names[int(c)] == image_category]
+    indices_of_category = [
+        i for i, c in enumerate(cls_indices)
+        if class_names[int(c)] == image_category
+    ]
+
     avg_confidence = float(np.mean(conf_scores[indices_of_category]))
-    
+
     return {"severity": image_category, "confidence": avg_confidence}
+
 
 @app.post("/add_problem")
 async def add_problem(
@@ -158,33 +196,71 @@ async def add_problem(
 
 
 def process_problem(pid: int, img_bytes: bytes, Latitude: str, Longitude: str):
-    # Run YOLO model
-    nparr = np.frombuffer(img_bytes, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-    result = predict_pothole(img)
 
-    # Get OSM amenities
-    nearby_counts = {}
-    if Latitude and Longitude:
-        lat, lon = float(Latitude), float(Longitude)
-        for amenity in ["hospital", "school", "bank", "university"]:
-            nearby_counts[amenity] = get_osm_nearby_count(lat, lon, amenity, radius=500)
+    try:
+        # Decode image
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
-    # Calculate severity score
-    pothole_weights = {"minor_pothole": 1, "medium_pothole": 2, "major_pothole": 3}
-    amenity_weights = {"hospital": 3, "school": 2, "bank": 1, "university": 2}
-    pothole_factor = pothole_weights.get(result["severity"], 0) * result["confidence"]
-    amenity_factor = sum(nearby_counts[a] * w for a, w in amenity_weights.items()) / 10
-    final_score = pothole_factor + amenity_factor
-    overall_severity = (
-        "Low" if final_score < 1.5 else "Moderate" if final_score < 3 else "High"
-    )
+        # Run YOLO prediction
+        result = predict_pothole(img)
 
-    # Update Supabase record
-    supabase.table("problems").update({
-        "severity_status": final_score,
-        "overall_severity": overall_severity,
-    }).eq("pid", pid).execute()
+        # Default amenity counts
+        nearby_counts = {
+            "hospital": 0,
+            "school": 0,
+            "bank": 0,
+            "university": 0
+        }
+
+        # Get OSM amenities (safe)
+        if Latitude and Longitude:
+            lat, lon = float(Latitude), float(Longitude)
+            nearby_counts = get_all_amenities(lat, lon, radius=300)
+
+        # Severity scoring
+        pothole_weights = {
+            "minor_pothole": 1,
+            "medium_pothole": 2,
+            "major_pothole": 3
+        }
+
+        amenity_weights = {
+            "hospital": 3,
+            "school": 2,
+            "bank": 1,
+            "university": 2
+        }
+
+        pothole_factor = pothole_weights.get(
+            result["severity"], 0
+        ) * result["confidence"]
+
+        amenity_factor = sum(
+            nearby_counts[a] * w
+            for a, w in amenity_weights.items()
+        ) / 10
+
+        final_score = pothole_factor + amenity_factor
+
+        if final_score < 1.5:
+            overall_severity = "Low"
+        elif final_score < 3:
+            overall_severity = "Moderate"
+        else:
+            overall_severity = "High"
+
+        # Update database
+        supabase.table("problems").update({
+            "severity_status": final_score,
+            "overall_severity": overall_severity,
+        }).eq("pid", pid).execute()
+
+        print(f"Problem {pid} processed successfully")
+
+    except Exception as e:
+        print(f"Error processing problem {pid}: {e}")
+
 
 # ----------------------
 # Example route: Fetch all users
